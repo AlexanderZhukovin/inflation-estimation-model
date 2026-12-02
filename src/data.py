@@ -1,75 +1,54 @@
+"""
+Dataset loading.
+
+Read the panel CSV and bring it to the internal long format used by the rest
+of the code: one row per (entity, month) with columns `date`, `entity`,
+`y` (the target) and the raw macro indicators.
+"""
+
+import logging
+
 import pandas as pd
 
-REQUIRED_COLUMNS = [
-    "Date",
-    "Country",
-    "CPI_Index",
-    "Official_Currency_to_USD",
-    "Official_Currency_to_EUR",
-    "Key_Rate",
-    "Brent_Oil",
-    "GDP_yoy",
-    "Global_GPR_Index",
-    "Gold_Price",
-    "VIX_Index",
-    "Unemployment",
-    "REER",
-    "Money_Supply_yoy",
-    "Metals_Index",
-    "FAO_FFPI",
-    "Industrial_Production_yoy",
-]
+logger = logging.getLogger(__name__)
 
 
-def _fix_global_gpr(df):
-    # UA rows contain a country-specific GPR variant, not the global
-    # Caldara-Iacoviello index. LT and LV carry the correct global series.
-    gpr_global = df[df["Country"] == "LT"].set_index("Date")["Global_GPR_Index"]
-    ua_mask = df["Country"] == "UA"
-    df.loc[ua_mask, "Global_GPR_Index"] = df.loc[ua_mask, "Date"].map(gpr_global)
-    return df
+def load_panel(cfg) -> pd.DataFrame:
+    """Load, validate, patch and filter the dataset described by `cfg.data`."""
+    columns = cfg.data.columns
+    df = pd.read_csv(cfg.data.path)
 
-
-def load_dataset(path):
-    df = pd.read_csv(path, parse_dates=["Date"])
-    df = df.sort_values(["Country", "Date"]).reset_index(drop=True)
-    df = _fix_global_gpr(df)
-    return df
-
-
-def validate_schema(df):
-    missing = [c for c in REQUIRED_COLUMNS if c not in df.columns]
+    required = [columns.date, columns.entity, columns.target]
+    missing = [c for c in required if c not in df.columns]
     if missing:
-        raise ValueError(f"Dataset missing required columns: {missing}")
+        raise ValueError(f"Dataset is missing required columns: {missing}")
 
-    for col in ("Date", "Country"):
-        n_null = df[col].isna().sum()
-        if n_null > 0:
-            raise ValueError(
-                f"Column '{col}' has {n_null} null values — check dataset integrity"
-            )
-
-
-def split_train_test(df, train_end, test_start, test_countries=None, test_end=None):
-    train_df = df[df["Date"] <= pd.Timestamp(train_end)].reset_index(drop=True)
-
-    test_df = df[df["Date"] >= pd.Timestamp(test_start)]
-    if test_end:
-        test_df = test_df[test_df["Date"] <= pd.Timestamp(test_end)]
-    if test_countries:
-        test_df = test_df[test_df["Country"].isin(test_countries)]
-    return train_df, test_df.reset_index(drop=True)
-
-
-def get_country_subset(df, country):
-    return df[df["Country"] == country].reset_index(drop=True)
-
-
-def get_country_train_data(df, country, cfg):
-    subset = get_country_subset(df, country)
-    train, _ = split_train_test(subset, cfg.data.train_end, cfg.data.test_start)
-    train_start = (
-        cfg.data.ua_train_start if country == "UA" else cfg.data.lt_lv_train_start
+    df = df.rename(
+        columns={columns.date: "date", columns.entity: "entity", columns.target: "y"}
     )
-    train = train[train["Date"] >= pd.Timestamp(train_start)].reset_index(drop=True)
-    return train
+    for col in ("date", "entity"):
+        if df[col].isna().any():
+            raise ValueError(f"Column '{col}' contains missing values")
+    df["date"] = pd.to_datetime(df["date"])
+
+    for patch in cfg.data.patches:
+        _copy_column(df, patch.column, patch.target_entity, patch.source_entity)
+
+    df = df[
+        df["entity"].isin(cfg.data.entities)
+        & (df["date"] >= pd.Timestamp(cfg.data.train_start))
+    ]
+
+    missing_target = df["y"].isna()
+    if missing_target.any():
+        logger.warning("Dropping %d rows with missing target", missing_target.sum())
+        df = df[~missing_target]
+
+    return df.sort_values(["entity", "date"]).reset_index(drop=True)
+
+
+def _copy_column(df, column, target_entity, source_entity):
+    """Overwrite `column` of `target_entity` with `source_entity`'s values on the same dates."""
+    source_values = df.loc[df["entity"] == source_entity].set_index("date")[column]
+    is_target = df["entity"] == target_entity
+    df.loc[is_target, column] = df.loc[is_target, "date"].map(source_values)
